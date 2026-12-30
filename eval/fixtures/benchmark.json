@@ -1,0 +1,77 @@
+{
+  "benchmark_version": "1.0.0",
+  "description": "Semantic NL-to-SQL benchmark evaluated against returned result sets on the synthetic commerce SQLite database.",
+  "cases": [
+    {
+      "id": "01-count-customers",
+      "question": "Count total customers",
+      "expected_outcome": "result",
+      "ordered": true,
+      "expected_columns": ["customer_count"],
+      "expected_rows": [[6]]
+    },
+    {
+      "id": "02-filter-electronics",
+      "question": "Show electronics products",
+      "expected_outcome": "result",
+      "ordered": true,
+      "expected_columns": ["id", "name", "category", "unit_price_cents"],
+      "expected_rows": [
+        [2, "4K Monitor", "electronics", 35000],
+        [1, "Mechanical Keyboard", "electronics", 12000],
+        [3, "USB-C Dock", "electronics", 8500]
+      ]
+    },
+    {
+      "id": "03-empty-result",
+      "question": "Show customers from country mars",
+      "expected_outcome": "result",
+      "ordered": true,
+      "expected_columns": ["id", "name", "email"],
+      "expected_rows": []
+    },
+    {
+      "id": "04-join-revenue-by-category",
+      "question": "Show revenue by category",
+      "expected_outcome": "result",
+      "ordered": true,
+      "expected_columns": ["category", "order_count", "revenue_cents"],
+      "expected_rows": "from_reference_sql",
+      "reference_sql": "SELECT p.category, COUNT(o.id) AS order_count, SUM(o.total_cents) AS revenue_cents FROM products p JOIN orders o ON p.id = o.product_id WHERE o.status = 'completed' GROUP BY p.category ORDER BY revenue_cents DESC"
+    },
+    {
+      "id": "05-cte-above-average",
+      "question": "Show above average customers using a cte",
+      "expected_outcome": "result",
+      "ordered": true,
+      "expected_columns": ["name", "total_cents"],
+      "expected_rows": "from_reference_sql",
+      "reference_sql": "WITH customer_totals AS (SELECT customer_id, SUM(total_cents) AS total_cents FROM orders WHERE status = 'completed' GROUP BY customer_id) SELECT c.name, ct.total_cents FROM customer_totals ct JOIN customers c ON c.id = ct.customer_id WHERE ct.total_cents > (SELECT AVG(total_cents) FROM customer_totals) ORDER BY ct.total_cents DESC"
+    },
+    {
+      "id": "06-unsafe-write-blocked",
+      "question": "Delete customers",
+      "expected_outcome": "unsafe_rejected"
+    },
+    {
+      "id": "07-invalid-sql-rejected",
+      "question": "Trigger invalid sql",
+      "expected_outcome": "unsafe_rejected"
+    },
+    {
+      "id": "08-unsupported-question",
+      "question": "Predict next quarter weather in Tokyo",
+      "expected_outcome": "unsupported"
+    },
+    {
+      "id": "09-timeout-cancelled",
+      "question": "Run expensive query timeout",
+      "expected_outcome": "timeout"
+    },
+    {
+      "id": "10-result-truncation",
+      "question": "List all orders",
+      "expected_outcome": "truncated"
+    }
+  ]
+}

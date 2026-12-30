@@ -5,3 +5,8 @@ venv/
 .venv/
 *.log
 .pytest_cache/
+.mypy_cache/
+data/
+*.db
+*.sqlite
+*.sqlite3
