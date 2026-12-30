@@ -26,6 +26,7 @@ class Settings:
     openrouter_model: str = "openai/gpt-4o-mini"
     provider_timeout_seconds: float = 20.0
     max_rows: int = 100
+    # Cap on compact UTF-8 JSON bytes of the serialized `rows` array (excluding HTTP envelope metadata).
     max_response_bytes: int = 262_144
     max_query_length: int = 4_000
     max_schema_tables: int = 50
