@@ -1,12 +1,26 @@
 # SQLMind
 
-A controlled, reproducible natural-language-to-SQL service built with FastAPI and Python 3.14. It translates questions into validated, read-only SQLite queries against **authorized** database sources and returns structured results with execution timing, referenced tables/columns, validation status, and explicit truncation metadata.
+**Controlled natural-language-to-SQL service for allowlisted SQLite sources — with positive AST validation, C-level read-only enforcement, and real VM query cancellation.**
+
+[Quick Start](#quick-start-zero-credentials-required) · [Demo Output](#actual-offline-demonstration-output-python--m-demooffline_demo) · [Architecture](#architecture) · [CI Evidence](#verification-evidence) · [Limitations](#security-boundary--limitations)
+
+Built with FastAPI and Python 3.14. Translates questions into validated, read-only SQLite queries against **authorized** database sources and returns structured results with execution timing, referenced tables/columns, validation status, and explicit truncation metadata (`max_rows` and `max_response_bytes`).
+
+> **Scope note:** SQLMind supports **SQLite only**. Its default `offline` provider is rule-based for credential-free verification and is **not** evidence of real LLM query accuracy.
 
 ## Problem Solved
 
 Naive NL-to-SQL apps commonly accept arbitrary caller-supplied `database_url` values, rely on keyword denylists (`sqlparse`) that miss `ATTACH`, `PRAGMA`, multi-statement queries, comments, or unsafe functions, confuse connection timeouts with query execution timeouts, block FastAPI's async event loop with synchronous DB calls, leak raw exceptions/secrets, fail to clean up connections on error, and skip runtime validation of LLM responses.
 
-SQLMind replaces those patterns with explicit, defense-in-depth read-only enforcement on SQLite, bounded execution with real VM-level query cancellation, a deterministic offline mode for zero-credential verification, and a semantic result-set evaluation harness.
+### What This Repository Implements & Practical Use Case
+
+For backend services exposing curated SQLite analytics or operational datasets to untrusted natural-language prompts, SQLMind implements:
+
+- An explicit `DatabaseRegistry` (`source_id` allowlist; caller-supplied URLs rejected with `422`).
+- Positive `sqlglot` AST validation allowing only single read-only `SELECT` / non-recursive CTE queries with allowlisted functions.
+- Defense-in-depth SQLite enforcement (`mode=ro` URI, `query_only=ON`, `trusted_schema=OFF`, `enable_load_extension(False)`, default-deny `set_authorizer()`).
+- Real execution timeout cancellation via `set_progress_handler()` (`504 QUERY_TIMEOUT`) and cancellation-safe bounded concurrency (`BoundedAsyncExecutor`).
+- Strict first-row-inclusive `MAX_RESPONSE_BYTES` enforcement on compact JSON-serialized `rows`, plus a 10-scenario offline demo and semantic result-set evaluation harness.
 
 ## Architecture
 
@@ -67,7 +81,7 @@ sqlmind/
 │   ├── fixtures/
 │   │   └── benchmark.json     # 10 semantic NL-to-SQL benchmark cases
 │   └── runner.py              # Semantic evaluation harness (offline & opt-in --live)
-├── tests/                     # Real SQLite integration & security tests (23 tests)
+├── tests/                     # Real SQLite integration & security tests (31 tests)
 ├── requirements.txt           # Pinned runtime dependencies
 ├── requirements-dev.txt       # Pinned dev/test/lint/typecheck dependencies
 ├── .flake8 / mypy.ini / pytest.ini
@@ -114,18 +128,20 @@ Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`.
 
 ## Actual Offline Demonstration Output (`python -m demo.offline_demo`)
 
+Captured directly on commit `d1567d8` (`Python 3.14.11`):
+
 ```text
 SQLMind — Deterministic Offline Demonstration
 =============================================
 NOTE: Uses DeterministicOfflineProvider (rule-based). Not real LLM natural-language reasoning.
 ---------------------------------------------
-[PASS] 1. Filtering (electronics products): HTTP 200 | rows=3 truncated=False reason=None exec=3ms tables=['products']
-[PASS] 2. Aggregation (count customers): HTTP 200 | rows=1 truncated=False reason=None exec=2ms tables=['customers']
-[PASS] 3. Join + grouping + ordering (top customer spend): HTTP 200 | rows=5 truncated=False reason=None exec=3ms tables=['customers', 'orders']
-[PASS] 4. Join + grouping (revenue by category): HTTP 200 | rows=3 truncated=False reason=None exec=2ms tables=['orders', 'products']
-[PASS] 5. CTE + subquery (above average spend): HTTP 200 | rows=4 truncated=False reason=None exec=2ms tables=['customers', 'orders']
-[PASS] 6. Empty result set: HTTP 200 | rows=0 truncated=False reason=None exec=1ms tables=['customers']
-[PASS] 7. Result truncation (max_rows=10): HTTP 200 | rows=10 truncated=True reason=max_rows exec=2ms tables=['orders']
+[PASS] 1. Filtering (electronics products): HTTP 200 | rows=3 truncated=False reason=None exec=0ms tables=['products']
+[PASS] 2. Aggregation (count customers): HTTP 200 | rows=1 truncated=False reason=None exec=0ms tables=['customers']
+[PASS] 3. Join + grouping + ordering (top customer spend): HTTP 200 | rows=5 truncated=False reason=None exec=0ms tables=['customers', 'orders']
+[PASS] 4. Join + grouping (revenue by category): HTTP 200 | rows=3 truncated=False reason=None exec=1ms tables=['orders', 'products']
+[PASS] 5. CTE + subquery (above average spend): HTTP 200 | rows=4 truncated=False reason=None exec=1ms tables=['customers', 'orders']
+[PASS] 6. Empty result set: HTTP 200 | rows=0 truncated=False reason=None exec=0ms tables=['customers']
+[PASS] 7. Result truncation (max_rows=10): HTTP 200 | rows=10 truncated=True reason=max_rows exec=0ms tables=['orders']
 [PASS] 8. Invalid SQL rejected: HTTP 400 | code=UNSAFE_SQL message=SQL validation rejected the query: Only read-only SELECT statements are permitted (got Alias)
 [PASS] 9. Blocked write attempt: HTTP 400 | code=UNSAFE_SQL message=SQL validation rejected the query: Only read-only SELECT statements are permitted (got Delete)
 [PASS] 10. Real SQLite execution timeout cancellation: HTTP 504 | code=QUERY_TIMEOUT message=Query cancelled after exceeding 0.35s execution deadline
@@ -139,7 +155,7 @@ Referenced tables: ['customers', 'orders']
 Columns: ['id', 'name', 'country', 'total_cents', 'order_count']
 Top row: {'id': 3, 'name': 'Kenji Sato', 'country': 'Japan', 'total_cents': 619500, 'order_count': 15}
 Provider mode: deterministic_offline
-Execution: 3ms
+Execution: 0ms
 ```
 
 ## Reproducible Semantic Evaluation (`python -m eval.runner`)
@@ -153,10 +169,10 @@ Evaluates **returned result sets** (not generated SQL string equality) across 10
   ```
   Live-provider evaluation has **not** been executed in this repository's verification run.
 
-Actual offline output:
+Actual offline output (commit `d1567d8`):
 
 ```text
-Totals: passed=10/10 correct=5 incorrect=0 unsafeRejected=2 unsupported=1 execFailures=0 timeouts=1 truncated=1 durationMs=516
+Totals: passed=10/10 correct=5 incorrect=0 unsafeRejected=2 unsupported=1 execFailures=0 timeouts=1 truncated=1 durationMs=437
 ```
 
 ## Optional Real-Model Mode (OpenRouter)
@@ -174,28 +190,24 @@ docker run -p 8000:8000 sqlmind
 
 ## Verification Evidence
 
-Executed locally on baseline `5be44a00110c1b8d04d40199396caa772c660a15` (`Python 3.14.11`, `sqlite3 3.55.0`):
+Latest verified `main`-branch GitHub Actions run: [CI Run #52765778672](https://github.com/theprashantdev/sqlmind/actions/runs/52765778672) (commit `d1567d8`, December 30, 2026, Python `3.14` on `ubuntu-latest` — passed on the exact pinned `requirements.txt` Pydantic v2 / Starlette 1.11.2 / FastAPI 0.170.5 stack):
 
-| Command | Exit Code | Result |
-|---|---|---|
-| `.venv/bin/pip check` | `0` | `No broken requirements found.` |
-| `.venv/bin/flake8 app demo eval tests conftest.py` | `0` | Passed (0 errors) |
-| `.venv/bin/mypy app demo eval` | `0` | `Success: no issues found in 20 source files` |
-| `.venv/bin/pytest --tb=short -v` | `0` | `23 passed` in `2.34s` (real SQLite; no mocked DB executor) |
-| `.venv/bin/python -m demo.offline_demo` | `0` | `10/10 scenarios passed` |
-| `.venv/bin/python -m eval.runner` | `0` | `10/10` semantic evaluation cases passed (`516ms`) |
-| Sample DB idempotency (`python -m app.sample_data` ×2) | `0` | `{'customers': 6, 'products': 7, 'orders': 150, 'payments': 90}` |
-| Real `uvicorn` startup probe (`/health`, `/ready`, `/api/databases`, `/api/query`, `/docs`) | `0` | All returned expected responses; graceful shutdown confirmed |
+| Check | Result |
+|---|---|
+| `pip check` | `No broken requirements found.` |
+| `flake8 app demo eval tests conftest.py` | Passed |
+| `mypy app demo eval` | `Success: no issues found in 20 source files` |
+| `pytest --tb=short -v` | **31 passed in 1.99s** (real SQLite; no mocked DB executor) |
+| `python -m demo.offline_demo` | **10/10 scenarios passed** |
+| `python -m eval.runner` | **10/10 semantic evaluation cases passed** (`durationMs=368`) |
+| `pip-audit -r requirements.txt` | `No known vulnerabilities found` |
+| `docker build -t sqlmind:ci .` | Passed |
 
-**Not executed locally:** `docker build` (no Docker daemon in Android Termux), live OpenRouter provider evaluation (`--live`), and GitHub Actions cloud execution.
+**Unverified in CI / locally:** Live OpenRouter provider evaluation (`--live`) has not been executed.
 
-**Dependency security closure & Android platform limitation:**
-- Upgraded runtime dependencies in `requirements.txt` to mutually compatible, supported, patched releases:
-  - `fastapi==0.170.5` (requires `starlette>=1.6.0`, `pydantic>=2.9.0`, `python>=3.11`)
-  - `starlette==1.11.2` (resolves `PYSEC-2026-1941` / `CVE-2025-54121`, `PYSEC-2026-1942` / `CVE-2025-62727`, `PYSEC-2026-161` / `CVE-2026-48710`, `PYSEC-2026-2280` / `CVE-2026-48817`, `PYSEC-2026-2281` / `CVE-2026-48818`, `PYSEC-2026-248` / `CVE-2026-54282`, and `PYSEC-2026-249` / `CVE-2026-54283`)
-  - `pydantic==2.14.4` (`pydantic-core==2.50.5`; updated `GeneratedSQLPayload`, `QueryRequest`, and `SchemaRequest` to `model_config = ConfigDict(extra="forbid")`)
-  - `python-dotenv==1.2.5` (resolves `PYSEC-2026-2270`)
-- **Android Termux limitation:** `pydantic>=2.9.0` depends on native `pydantic-core`, which has no prebuilt binary wheel for `cpython-314-aarch64-linux-android` and cannot build from source locally without a Rust/maturin toolchain supporting that triple. Therefore, the local 23-test / 10-demo / 10-eval run documented above was executed against the pre-upgrade Android-compatible pure-Python stack (`fastapi==0.115.12`, `pydantic==1.10.27`, `starlette==0.46.2`, `python-dotenv==1.2.5`). **Full verification of the exact patched Pydantic v2 / Starlette 1.11.2 versions (including `pip check`, `pytest`, `demo`, `eval`, strict `pip-audit -r requirements.txt`, and `docker build`) is configured in `.github/workflows/ci.yml` on `ubuntu-latest` Python 3.14.**
+**Dependency security closure & Android platform note:**
+- Runtime dependencies in `requirements.txt` are pinned to mutually compatible, patched releases: `fastapi==0.170.5`, `starlette==1.11.2`, `pydantic==2.14.4` (`pydantic-core==2.50.5`), and `python-dotenv==1.2.5`, resolving the Starlette and `python-dotenv` advisories checked by `pip-audit`.
+- On Android Termux (`cpython-314-aarch64-linux-android`), native `pydantic-core` has no prebuilt wheel; local demo/eval checks there run against an Android-compatible pure-Python stack, while [CI Run #52765778672](https://github.com/theprashantdev/sqlmind/actions/runs/52765778672) verifies the exact `requirements.txt` lock on Linux Python `3.14`.
 
 ## License
 
