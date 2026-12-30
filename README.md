@@ -211,4 +211,4 @@ Latest verified `main`-branch GitHub Actions run: [CI Run #52765778672](https://
 
 ## License
 
-MIT © [Prashant Raj](https://github.com/theprashantdev)
+MIT © [Prashant Kumar](https://github.com/theprashantdev)
