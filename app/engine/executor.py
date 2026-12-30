@@ -4,7 +4,7 @@ import asyncio
 import json
 import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -81,6 +81,17 @@ def _serialize_cell(value: Any) -> Any:
     return str(value)
 
 
+def _json_utf8_byte_length(value: Any) -> int:
+    """Return compact JSON UTF-8 byte length matching Starlette JSONResponse encoding."""
+    return len(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+
+
 def execute_sqlite_readonly(
     db_path: Path,
     sql: str,
@@ -92,7 +103,19 @@ def execute_sqlite_readonly(
     max_response_bytes: int = 262_144,
     progress_interval_ops: int = 1_000,
 ) -> ExecutionResult:
-    """Execute a SQL statement with defense-in-depth SQLite read-only enforcement & cancellation."""
+    """Execute a SQL statement with defense-in-depth SQLite read-only enforcement & cancellation.
+
+    `max_response_bytes` caps the UTF-8 byte length of the compact JSON-serialized `rows` array
+    (`json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")`), matching
+    FastAPI/Starlette `JSONResponse` wire encoding (brackets, comma delimiters, column keys, JSON
+    escaping, and UTF-8 bytes of serialized cell values). Outer HTTP envelope metadata (`question`,
+    `sql`, `explanation`, `columns`, `validation`, `execution_ms`, etc.) is outside this budget.
+
+    Rows are streamed via `cursor.fetchone()` and checked uniformly starting with the first row
+    so large batches are not fetched unnecessarily. If even the first row exceeds
+    `max_response_bytes`, `rows` is empty with `truncated=True` and
+    `truncation_reason="max_response_bytes"`.
+    """
     resolved = db_path.resolve()
     if not resolved.exists() or not resolved.is_file():
         raise DatabaseUnavailableError("Database file is not available")
@@ -131,26 +154,28 @@ def execute_sqlite_readonly(
             raise QueryExecutionError("Statement did not produce a readable result set")
 
         columns = [col[0] for col in cursor.description]
-        raw_rows = cursor.fetchmany(max_rows + 1)
+        rows: list[dict[str, Any]] = []
+        used_bytes = 2  # []
         truncated = False
         truncation_reason: str | None = None
 
-        if len(raw_rows) > max_rows:
-            raw_rows = raw_rows[:max_rows]
-            truncated = True
-            truncation_reason = "max_rows"
-
-        rows: list[dict[str, Any]] = []
-        used_bytes = 2  # []
-        for raw_row in raw_rows:
+        while len(rows) < max_rows:
+            raw_row = cursor.fetchone()
+            if raw_row is None:
+                break
             row_dict = {col: _serialize_cell(val) for col, val in zip(columns, raw_row)}
-            encoded_len = len(json.dumps(row_dict, separators=(",", ":")).encode("utf-8")) + 1
-            if rows and used_bytes + encoded_len > max_response_bytes:
+            delimiter_bytes = 1 if rows else 0  # ',' separates subsequent rows only
+            row_bytes = _json_utf8_byte_length(row_dict)
+            if used_bytes + delimiter_bytes + row_bytes > max_response_bytes:
                 truncated = True
                 truncation_reason = "max_response_bytes"
                 break
             rows.append(row_dict)
-            used_bytes += encoded_len
+            used_bytes += delimiter_bytes + row_bytes
+
+        if not truncated and len(rows) == max_rows and cursor.fetchone() is not None:
+            truncated = True
+            truncation_reason = "max_rows"
 
         elapsed_ms = int((time.monotonic() - start) * 1000)
         return ExecutionResult(
@@ -192,7 +217,12 @@ def execute_sqlite_readonly(
 
 
 class BoundedAsyncExecutor:
-    """Runs synchronous SQLite operations off the FastAPI event loop with bounded concurrency."""
+    """Runs synchronous SQLite operations off the FastAPI event loop with bounded concurrency.
+
+    Semaphore capacity is released only when the submitted executor future actually completes
+    (not merely when an awaiting coroutine is cancelled), preventing cancelled callers from
+    allowing unbounded outstanding or queued database work.
+    """
 
     def __init__(self, *, max_concurrency: int = 4, wait_seconds: float = 2.0) -> None:
         self._max_concurrency = max_concurrency
@@ -207,10 +237,36 @@ class BoundedAsyncExecutor:
             raise ConcurrencyLimitError() from exc
 
         loop = asyncio.get_running_loop()
+        released = False
+
+        def release_once() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._semaphore.release()
+
+        def on_done(fut: Future[Any]) -> None:
+            if not fut.cancelled():
+                fut.exception()
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(release_once)
+            except RuntimeError:
+                pass
+
         try:
-            return await loop.run_in_executor(self._pool, lambda: fn(*args, **kwargs))
+            future = self._pool.submit(fn, *args, **kwargs)
+        except BaseException:
+            release_once()
+            raise
+
+        future.add_done_callback(on_done)
+        wrapped = asyncio.wrap_future(future, loop=loop)
+        try:
+            return await wrapped
         finally:
-            self._semaphore.release()
+            if future.done():
+                release_once()
 
     def shutdown(self) -> None:
         self._pool.shutdown(wait=True, cancel_futures=False)
