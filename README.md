@@ -189,9 +189,13 @@ Executed locally on baseline `5be44a00110c1b8d04d40199396caa772c660a15` (`Python
 
 **Not executed locally:** `docker build` (no Docker daemon in Android Termux), live OpenRouter provider evaluation (`--live`), and GitHub Actions cloud execution.
 
-**Dependency audit (`pip-audit -r requirements.txt`):**
-- Fixed `python-dotenv` (`1.1.0` → `1.2.5`, resolving `PYSEC-2026-2270`).
-- Remaining advisories reported on `starlette==0.46.2` (`PYSEC-2026-1941`, `PYSEC-2026-1942`, `PYSEC-2026-161`, `PYSEC-2026-2280`, `PYSEC-2026-2281`, `PYSEC-2026-248`, `PYSEC-2026-249`; fixed in `starlette>=1.3.1`). Upgrading `starlette` to `>=1.3.1` requires newer FastAPI + Pydantic v2 (`pydantic-core`), which cannot be built/installed as a binary wheel on `aarch64-linux-android` Python 3.14 in this local environment. Upgrade `fastapi`, `pydantic>=2`, and `starlette>=1.3.1` together before any public production deployment on Linux/Docker.
+**Dependency security closure & Android platform limitation:**
+- Upgraded runtime dependencies in `requirements.txt` to mutually compatible, supported, patched releases:
+  - `fastapi==0.170.5` (requires `starlette>=1.6.0`, `pydantic>=2.9.0`, `python>=3.11`)
+  - `starlette==1.11.2` (resolves `PYSEC-2026-1941` / `CVE-2025-54121`, `PYSEC-2026-1942` / `CVE-2025-62727`, `PYSEC-2026-161` / `CVE-2026-48710`, `PYSEC-2026-2280` / `CVE-2026-48817`, `PYSEC-2026-2281` / `CVE-2026-48818`, `PYSEC-2026-248` / `CVE-2026-54282`, and `PYSEC-2026-249` / `CVE-2026-54283`)
+  - `pydantic==2.14.4` (`pydantic-core==2.50.5`; updated `GeneratedSQLPayload`, `QueryRequest`, and `SchemaRequest` to `model_config = ConfigDict(extra="forbid")`)
+  - `python-dotenv==1.2.5` (resolves `PYSEC-2026-2270`)
+- **Android Termux limitation:** `pydantic>=2.9.0` depends on native `pydantic-core`, which has no prebuilt binary wheel for `cpython-314-aarch64-linux-android` and cannot build from source locally without a Rust/maturin toolchain supporting that triple. Therefore, the local 23-test / 10-demo / 10-eval run documented above was executed against the pre-upgrade Android-compatible pure-Python stack (`fastapi==0.115.12`, `pydantic==1.10.27`, `starlette==0.46.2`, `python-dotenv==1.2.5`). **Full verification of the exact patched Pydantic v2 / Starlette 1.11.2 versions (including `pip check`, `pytest`, `demo`, `eval`, strict `pip-audit -r requirements.txt`, and `docker build`) is configured in `.github/workflows/ci.yml` on `ubuntu-latest` Python 3.14.**
 
 ## License
 

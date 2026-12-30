@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.errors import SQLMindError
 from app.engine.service import SQLMindService
@@ -10,20 +10,18 @@ router = APIRouter(prefix="/api", tags=["query"])
 
 
 class QueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(..., min_length=1, max_length=1_000)
     source_id: str | None = Field(default=None, min_length=1, max_length=64)
     max_rows: int | None = Field(default=None, ge=1, le=5_000)
     query_timeout_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
 
-    class Config:
-        extra = "forbid"
-
 
 class SchemaRequest(BaseModel):
-    source_id: str | None = Field(default=None, min_length=1, max_length=64)
+    model_config = ConfigDict(extra="forbid")
 
-    class Config:
-        extra = "forbid"
+    source_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _get_service(request: Request) -> SQLMindService:

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.errors import (
     MalformedProviderResponseError,
@@ -16,11 +16,10 @@ from app.core.errors import (
 
 
 class GeneratedSQLPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     sql: str = Field(..., min_length=1, max_length=4_000)
     explanation: str = Field(default="", max_length=500)
-
-    class Config:
-        extra = "forbid"
 
 
 @dataclass(frozen=True)

@@ -21,8 +21,11 @@ jobs:
           python-version: '3.14'
           cache: 'pip'
 
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+      - name: Clean install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements-dev.txt
+
+      - name: Verify dependency consistency
+        run: pip check
 
       - name: Lint with flake8
         run: flake8 app demo eval tests conftest.py
@@ -38,6 +41,9 @@ jobs:
 
       - name: Run semantic evaluation harness
         run: python -m eval.runner
+
+      - name: Audit runtime dependencies
+        run: pip-audit -r requirements.txt
 
   docker:
     runs-on: ubuntu-latest
