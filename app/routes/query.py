@@ -1,46 +1,60 @@
-import time
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from app.engine.introspector import introspect_schema, schema_to_prompt_text
-from app.engine.generator import generate_sql
-from app.engine.executor import execute_query
-from app.engine.safety import validate_sql
-from app.core.config import settings
+from __future__ import annotations
+
+from fastapi import APIRouter, Request
+from pydantic import BaseModel, Field
+
+from app.core.errors import SQLMindError
+from app.engine.service import SQLMindService
 
 router = APIRouter(prefix="/api", tags=["query"])
 
-class QueryRequest(BaseModel):
-    question: str
-    database_url: str | None = None
-    dialect: str = "postgresql"
 
-@router.post("/query")
-async def natural_language_query(req: QueryRequest):
-    db_url = req.database_url or settings.default_database_url
-    if not db_url:
-        raise HTTPException(400, "No database URL provided")
-    try:
-        schema = introspect_schema(db_url)
-    except Exception as e:
-        raise HTTPException(400, f"Could not connect to database: {str(e)}")
-    schema_text = schema_to_prompt_text(schema)
-    sql = await generate_sql(req.question, schema_text, req.dialect)
-    is_safe, reason = validate_sql(sql)
-    if not is_safe:
-        raise HTTPException(400, f"Unsafe SQL generated: {reason}")
-    try:
-        result = execute_query(db_url, sql)
-    except Exception as e:
-        raise HTTPException(500, f"Query execution failed: {str(e)}")
-    return {"question": req.question, "sql": sql, **result}
+class QueryRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=1_000)
+    source_id: str | None = Field(default=None, min_length=1, max_length=64)
+    max_rows: int | None = Field(default=None, ge=1, le=5_000)
+    query_timeout_seconds: float | None = Field(default=None, gt=0.0, le=30.0)
+
+    class Config:
+        extra = "forbid"
+
+
+class SchemaRequest(BaseModel):
+    source_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    class Config:
+        extra = "forbid"
+
+
+def _get_service(request: Request) -> SQLMindService:
+    service = getattr(request.app.state, "service", None)
+    if service is None:
+        raise SQLMindError("Service not initialized", status_code=503)
+    return service
+
+
+@router.get("/databases")
+async def list_databases(request: Request) -> dict[str, object]:
+    service = _get_service(request)
+    return {"databases": service.list_databases()}
+
 
 @router.post("/schema")
-async def get_schema(req: QueryRequest):
-    db_url = req.database_url or settings.default_database_url
-    if not db_url:
-        raise HTTPException(400, "No database URL provided")
-    try:
-        schema = introspect_schema(db_url)
-    except Exception as e:
-        raise HTTPException(400, f"Database connection failed: {str(e)}")
-    return {"schema": schema, "table_count": len(schema)}
+async def get_schema(req: SchemaRequest, request: Request) -> dict[str, object]:
+    service = _get_service(request)
+    default_id: str = request.app.state.settings.default_source_id
+    source_id = req.source_id or default_id
+    return await service.get_schema(source_id)
+
+
+@router.post("/query")
+async def natural_language_query(req: QueryRequest, request: Request) -> dict[str, object]:
+    service = _get_service(request)
+    default_id: str = request.app.state.settings.default_source_id
+    source_id = req.source_id or default_id
+    return await service.run_question(
+        req.question,
+        source_id,
+        max_rows_override=req.max_rows,
+        query_timeout_override=req.query_timeout_seconds,
+    )

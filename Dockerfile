@@ -1,15 +1,25 @@
-FROM python:3.11-slim
+FROM python:3.14-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    SAMPLE_DB_PATH=/app/data/sample.db \
+    SQLMIND_PROVIDER=offline
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc libpq-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN groupadd -r sqlmind && useradd -r -g sqlmind sqlmind
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY app ./app
+COPY demo ./demo
+COPY eval ./eval
+
+RUN mkdir -p /app/data && python -m app.sample_data --path /app/data/sample.db \
+    && chown -R sqlmind:sqlmind /app/data
+
+USER sqlmind
 
 EXPOSE 8000
 

@@ -1,142 +1,197 @@
-API Endpoint:
-https://sqlmind-lupf.onrender.com
-
-Interactive API Documentation:
-https://sqlmind-lupf.onrender.com/docs
 # SQLMind
 
-> Describe the data you need in plain English. Get back an optimized SQL query, execute it, and see the results.
+A controlled, reproducible natural-language-to-SQL service built with FastAPI and Python 3.14. It translates questions into validated, read-only SQLite queries against **authorized** database sources and returns structured results with execution timing, referenced tables/columns, validation status, and explicit truncation metadata.
 
-[![Python](https://img.shields.io/badge/Python-3.11-blue?style=flat-square&logo=python)]()
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.111-green?style=flat-square&logo=fastapi)]()
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
-[![CI](https://github.com/theprashantdev/sqlmind/actions/workflows/ci.yml/badge.svg)](https://github.com/theprashantdev/sqlmind/actions/workflows/ci.yml)
+## Problem Solved
 
-## What It Does
+Naive NL-to-SQL apps commonly accept arbitrary caller-supplied `database_url` values, rely on keyword denylists (`sqlparse`) that miss `ATTACH`, `PRAGMA`, multi-statement queries, comments, or unsafe functions, confuse connection timeouts with query execution timeouts, block FastAPI's async event loop with synchronous DB calls, leak raw exceptions/secrets, fail to clean up connections on error, and skip runtime validation of LLM responses.
 
-1. Connect SQLMind to any PostgreSQL, MySQL, or SQLite database
-2. Ask a question in plain English: `"Show me the top 10 customers by total order value"`
-3. SQLMind reads your schema, generates a correct SQL query, validates it is read-only, executes it, and returns the results
-4. Every generated query is validated before execution — write operations (`DELETE`, `DROP`, `INSERT`, `UPDATE`, etc.) are blocked at the safety layer
+SQLMind replaces those patterns with explicit, defense-in-depth read-only enforcement on SQLite, bounded execution with real VM-level query cancellation, a deterministic offline mode for zero-credential verification, and a semantic result-set evaluation harness.
 
-## Quick Start
+## Architecture
+
+```mermaid
+flowchart TD
+    REQ["Client (POST /api/query)\n{question, source_id}"] --> REG["DatabaseRegistry\n(allowlisted source_id only; rejects raw URLs)"]
+    REG --> INTRO["Read-Only Schema Introspection\n(bounded tables/columns/chars, guaranteed close)"]
+    INTRO --> GEN["SQL Generator Provider\n(DeterministicOfflineProvider or OpenRouterProvider)"]
+    GEN --> RVAL["Runtime Response Validation\n(strict JSON envelope + Pydantic payload)"]
+    RVAL --> AST["Positive AST SQL Validator (sqlglot)\n(exact 1 SELECT/WITH-SELECT, allowed nodes/funcs,\nno comments/recursive CTEs/qualifiers/sqlite_*)"]
+    AST --> EXEC["BoundedAsyncExecutor\n(ThreadPoolExecutor + Semaphore off event loop)"]
+    EXEC --> DB["Hardened SQLite Read-Only Connection\n(mode=ro URI, query_only=ON, trusted_schema=OFF,\nenable_load_extension(False), C-level set_authorizer,\nset_progress_handler REAL query cancellation)"]
+    DB --> RES["Structured Response\n(sql, tables, columns, validation, rows, truncated, ms)"]
+```
+
+## Security Boundary & Limitations
+
+SQLMind applies **layered** read-only controls rather than claiming a SQL parser alone makes arbitrary SQL safe:
+
+1. **Authorized sources only:** Callers pass a configured `source_id` resolved through `DatabaseRegistry`. Caller-supplied `database_url` fields are rejected (`extra = "forbid"` → `422 INVALID_REQUEST`).
+2. **Positive AST validation (`app/engine/safety.py`):** Uses `sqlglot` (`read="sqlite"`, `ErrorLevel.RAISE`) to require exactly one read-only `SELECT` / set-operation statement (non-recursive CTEs, subqueries, and quoted identifiers allowed). Rejects SQL comments (`--`, `/*`), null bytes, recursive CTEs, multiple statements, database/schema qualifiers (`main.x`, `other.x`), internal `sqlite_*` tables, disallowed AST constructs, and any function outside `ALLOWED_SQLITE_FUNCTIONS`.
+3. **Database-level read-only enforcement (`app/engine/executor.py`):** Opens SQLite with `file:<path>?mode=ro` URI, disables extension loading (`enable_load_extension(False)`), runs `PRAGMA query_only = ON` and `PRAGMA trusted_schema = OFF`, and installs a default-deny C-level `conn.set_authorizer()` callback that independently blocks writes, `ATTACH`/`DETACH`, `PRAGMA`, `VACUUM`, `REINDEX`, `SQLITE_RECURSIVE`, cross-DB access, `sqlite_*` reads, and non-allowlisted functions even if application validation is bypassed.
+4. **Separate connection vs. execution deadlines:** `CONNECT_TIMEOUT` bounds `sqlite3.connect(..., timeout=...)`; `QUERY_TIMEOUT` is enforced via SQLite's `conn.set_progress_handler()` callback, which actually interrupts the SQLite VM on expensive queries (returning `504 QUERY_TIMEOUT`).
+5. **Bounded resources:** Enforces `MAX_QUERY_LENGTH`, `MAX_SCHEMA_TABLES`, `MAX_SCHEMA_COLUMNS`, `MAX_SCHEMA_CHARS`, `MAX_ROWS`, `MAX_RESPONSE_BYTES`, `MAX_CONCURRENCY`, and `CONCURRENCY_WAIT_SECONDS`.
+6. **Non-blocking & redacted:** Runs blocking SQLite operations in a dedicated bounded `ThreadPoolExecutor` so `/health` remains responsive. Unexpected errors return generic `500 INTERNAL_ERROR` payloads; logs redact secrets, bearer tokens, and connection URLs.
+
+**Honest limitations:**
+- **Only SQLite is enabled and verified.** Legacy PostgreSQL/MySQL claims from v1 were removed because those backends are not implemented or tested in this hardened baseline.
+- **No authentication/authorization layer** is included for multi-tenant HTTP callers; place SQLMind behind an API gateway or auth proxy before exposing it on an untrusted network.
+- **Progress-handler cancellation is cooperative per VM opcode batch** (`progress_interval_ops`), so cancellation latency slightly exceeds the exact deadline.
+- **Read-only SQLite cannot guarantee constant-time CPU usage** on arbitrary adversarial joins prior to timeout; `MAX_CONCURRENCY` and `QUERY_TIMEOUT` bound blast radius.
+- **Offline provider is rule-based only**, not real LLM reasoning.
+- **Benchmark size:** 10 synthetic commerce cases verify semantic correctness, safety rejections, timeouts, and truncation — not statistical real-model accuracy.
+
+## Project Structure
+
+```text
+sqlmind/
+├── app/
+│   ├── main.py                # FastAPI app factory, lifespan, safe error handlers
+│   ├── sample_data.py         # Idempotent synthetic commerce DB seeder CLI
+│   ├── core/
+│   │   ├── config.py          # Validated dataclass settings & authorized DB allowlist
+│   │   ├── errors.py          # Typed public error taxonomy
+│   │   └── logging.py         # Structured JSON logger with secret/URL redaction
+│   ├── engine/
+│   │   ├── registry.py        # Authorized read-only DatabaseRegistry
+│   │   ├── safety.py          # Positive sqlglot AST SQL validator
+│   │   ├── introspector.py    # Read-only SQLite schema introspection (guaranteed close)
+│   │   ├── executor.py        # Hardened SQLite executor + progress-handler cancellation
+│   │   ├── generator.py       # DeterministicOfflineProvider + OpenRouterProvider
+│   │   └── service.py         # End-to-end query lifecycle orchestrator
+│   └── routes/
+│       └── query.py           # /api/databases, /api/schema, /api/query
+├── demo/
+│   └── offline_demo.py        # 10-scenario credential-free CLI demo
+├── eval/
+│   ├── fixtures/
+│   │   └── benchmark.json     # 10 semantic NL-to-SQL benchmark cases
+│   └── runner.py              # Semantic evaluation harness (offline & opt-in --live)
+├── tests/                     # Real SQLite integration & security tests (23 tests)
+├── requirements.txt           # Pinned runtime dependencies
+├── requirements-dev.txt       # Pinned dev/test/lint/typecheck dependencies
+├── .flake8 / mypy.ini / pytest.ini
+├── Dockerfile                 # Non-root python:3.14-slim image with seeded sample DB
+├── .github/workflows/ci.yml   # Credential-free CI (Python 3.14 + Docker build)
+└── .env.example               # Safe environment variable template
+```
+
+## Quick Start (Zero Credentials Required)
+
+Requires Python `>=3.12` (verified on `Python 3.14.11`).
 
 ```bash
-git clone https://github.com/theprashantdev/sqlmind
+git clone https://github.com/theprashantdev/sqlmind.git
 cd sqlmind
-pip install -r requirements.txt
-cp .env.example .env
-# Edit .env — set OPENROUTER_API_KEY
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+
+# 1. Seed the synthetic commerce database (idempotent)
+.venv/bin/python -m app.sample_data --path data/sample.db
+
+# 2. Run the 10-scenario deterministic offline demo
+.venv/bin/python -m demo.offline_demo
+
+# 3. Run the semantic evaluation harness
+.venv/bin/python -m eval.runner
+
+# 4. Run the API server (defaults to SQLMIND_PROVIDER=offline)
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open **http://localhost:8000/docs** for interactive API docs.
+Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`.
 
-## Environment Variables
+### API Endpoints
 
-```env
-OPENROUTER_API_KEY=your_openrouter_api_key_here
-OPENROUTER_MODEL=openai/gpt-4o-mini
-DEFAULT_DATABASE_URL=postgresql://user:password@localhost:5432/mydb
-MAX_ROWS=1000
-QUERY_TIMEOUT=10
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/` | Service name, version, and active `provider_mode` |
+| `GET` | `/health` | Event-loop liveness probe |
+| `GET` | `/ready` | Default authorized database readiness probe |
+| `GET` | `/api/databases` | List authorized read-only database sources |
+| `POST` | `/api/schema` | Introspect schema for an authorized `source_id` |
+| `POST` | `/api/query` | Run NL → schema → SQL → validation → controlled execution |
+
+## Actual Offline Demonstration Output (`python -m demo.offline_demo`)
+
+```text
+SQLMind — Deterministic Offline Demonstration
+=============================================
+NOTE: Uses DeterministicOfflineProvider (rule-based). Not real LLM natural-language reasoning.
+---------------------------------------------
+[PASS] 1. Filtering (electronics products): HTTP 200 | rows=3 truncated=False reason=None exec=3ms tables=['products']
+[PASS] 2. Aggregation (count customers): HTTP 200 | rows=1 truncated=False reason=None exec=2ms tables=['customers']
+[PASS] 3. Join + grouping + ordering (top customer spend): HTTP 200 | rows=5 truncated=False reason=None exec=3ms tables=['customers', 'orders']
+[PASS] 4. Join + grouping (revenue by category): HTTP 200 | rows=3 truncated=False reason=None exec=2ms tables=['orders', 'products']
+[PASS] 5. CTE + subquery (above average spend): HTTP 200 | rows=4 truncated=False reason=None exec=2ms tables=['customers', 'orders']
+[PASS] 6. Empty result set: HTTP 200 | rows=0 truncated=False reason=None exec=1ms tables=['customers']
+[PASS] 7. Result truncation (max_rows=10): HTTP 200 | rows=10 truncated=True reason=max_rows exec=2ms tables=['orders']
+[PASS] 8. Invalid SQL rejected: HTTP 400 | code=UNSAFE_SQL message=SQL validation rejected the query: Only read-only SELECT statements are permitted (got Alias)
+[PASS] 9. Blocked write attempt: HTTP 400 | code=UNSAFE_SQL message=SQL validation rejected the query: Only read-only SELECT statements are permitted (got Delete)
+[PASS] 10. Real SQLite execution timeout cancellation: HTTP 504 | code=QUERY_TIMEOUT message=Query cancelled after exceeding 0.35s execution deadline
+---------------------------------------------
+Summary: 10/10 scenarios passed
+
+Sample Structured Response (Scenario 3 — Top Customer Spend):
+---------------------------------------------
+SQL: SELECT c.id, c.name, c.country, SUM(o.total_cents) AS total_cents, COUNT(o.id) AS order_count FROM customers AS c JOIN orders AS o ON c.id = o.customer_id WHERE o.status = 'completed' GROUP BY c.id, c.name, c.country ORDER BY total_cents DESC LIMIT 5
+Referenced tables: ['customers', 'orders']
+Columns: ['id', 'name', 'country', 'total_cents', 'order_count']
+Top row: {'id': 3, 'name': 'Kenji Sato', 'country': 'Japan', 'total_cents': 619500, 'order_count': 15}
+Provider mode: deterministic_offline
+Execution: 3ms
 ```
 
-`DEFAULT_DATABASE_URL` is optional. If not set, callers must provide `database_url` in each request.
+## Reproducible Semantic Evaluation (`python -m eval.runner`)
 
-## API Endpoints
+Evaluates **returned result sets** (not generated SQL string equality) across 10 benchmark cases on the seeded commerce SQLite database.
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/api/query` | Ask a question, get SQL + results |
-| `POST` | `/api/schema` | Inspect the schema of a connected database |
-| `GET` | `/health` | Health check |
+- **Default offline mode (`python -m eval.runner`):** Uses `DeterministicOfflineProvider` to verify pipeline semantics, safety rejections, timeout cancellation, and truncation. **Not evidence of real LLM accuracy.**
+- **Optional live-provider mode (`--live`):** Requires explicit authorization:
+  ```bash
+  ALLOW_LIVE_EVAL=true OPENROUTER_API_KEY=... OPENROUTER_MODEL=openai/gpt-4o-mini python -m eval.runner --live
+  ```
+  Live-provider evaluation has **not** been executed in this repository's verification run.
 
-## Example Request
+Actual offline output:
 
-```bash
-curl -X POST http://localhost:8000/api/query \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "question": "Top 5 customers by total order value",
-    "database_url": "postgresql://user:pass@localhost/mydb"
-  }'
+```text
+Totals: passed=10/10 correct=5 incorrect=0 unsafeRejected=2 unsupported=1 execFailures=0 timeouts=1 truncated=1 durationMs=516
 ```
 
-```json
-{
-  "question": "Top 5 customers by total order value",
-  "sql": "SELECT c.name, SUM(o.total) AS total_value FROM customers c JOIN orders o ON c.id = o.customer_id GROUP BY c.id ORDER BY total_value DESC LIMIT 5",
-  "columns": ["name", "total_value"],
-  "rows": [{"name": "Acme Corp", "total_value": 142000}],
-  "row_count": 5,
-  "execution_ms": 12
-}
-```
+## Optional Real-Model Mode (OpenRouter)
 
-## Safety
-
-Every generated query is validated before execution. Only `SELECT` is permitted. Any query containing `INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `ALTER`, `CREATE`, or `EXEC` is rejected with a `400` error before it reaches the database.
-
-## Running Tests
-
-Tests use mocked LLM and database calls — no API key or live database needed.
-
-```bash
-pytest --tb=short -v
-```
+Set `SQLMIND_PROVIDER=openrouter` and `OPENROUTER_API_KEY` in `.env` (never committed). The LLM receives only authorized schema text and the user question, returns a strict JSON object (`{"sql": "...", "explanation": "..."}`), has zero control over database connections or security settings, and its output still passes the full `sqlglot` AST validator and SQLite read-only authorizer.
 
 ## Docker
 
 ```bash
 docker build -t sqlmind .
-docker run -p 8000:8000 --env-file .env sqlmind
+docker run -p 8000:8000 sqlmind
 ```
 
-## Architecture
+*(Docker build is configured in `.github/workflows/ci.yml` and has not been executed locally on Android Termux.)*
 
-```
-POST /api/query
-       │
-       ▼
-  Schema Introspection
-  (read table/column structure from DB)
-       │
-       ▼
-  SQL Generation
-  (OpenRouter LLM — SELECT only)
-       │
-       ▼
-  Safety Validation
-  (block any non-SELECT keywords)
-       │
-       ▼
-  Query Execution
-  (return columns + rows + timing)
-```
+## Verification Evidence
 
-## Project Structure
+Executed locally on baseline `5be44a00110c1b8d04d40199396caa772c660a15` (`Python 3.14.11`, `sqlite3 3.55.0`):
 
-```
-sqlmind/
-├── app/
-│   ├── core/config.py        # Pydantic settings
-│   ├── engine/
-│   │   ├── generator.py      # OpenRouter SQL generation
-│   │   ├── executor.py       # Query execution
-│   │   ├── introspector.py   # Schema reading
-│   │   └── safety.py         # SQL validation
-│   ├── routes/query.py       # API routes
-│   └── main.py
-├── tests/
-│   ├── test_safety.py
-│   └── test_api.py
-├── conftest.py
-├── pytest.ini
-├── requirements.txt
-├── Dockerfile
-└── .env.example
-```
+| Command | Exit Code | Result |
+|---|---|---|
+| `.venv/bin/pip check` | `0` | `No broken requirements found.` |
+| `.venv/bin/flake8 app demo eval tests conftest.py` | `0` | Passed (0 errors) |
+| `.venv/bin/mypy app demo eval` | `0` | `Success: no issues found in 20 source files` |
+| `.venv/bin/pytest --tb=short -v` | `0` | `23 passed` in `2.34s` (real SQLite; no mocked DB executor) |
+| `.venv/bin/python -m demo.offline_demo` | `0` | `10/10 scenarios passed` |
+| `.venv/bin/python -m eval.runner` | `0` | `10/10` semantic evaluation cases passed (`516ms`) |
+| Sample DB idempotency (`python -m app.sample_data` ×2) | `0` | `{'customers': 6, 'products': 7, 'orders': 150, 'payments': 90}` |
+| Real `uvicorn` startup probe (`/health`, `/ready`, `/api/databases`, `/api/query`, `/docs`) | `0` | All returned expected responses; graceful shutdown confirmed |
+
+**Not executed locally:** `docker build` (no Docker daemon in Android Termux), live OpenRouter provider evaluation (`--live`), and GitHub Actions cloud execution.
+
+**Dependency audit (`pip-audit -r requirements.txt`):**
+- Fixed `python-dotenv` (`1.1.0` → `1.2.5`, resolving `PYSEC-2026-2270`).
+- Remaining advisories reported on `starlette==0.46.2` (`PYSEC-2026-1941`, `PYSEC-2026-1942`, `PYSEC-2026-161`, `PYSEC-2026-2280`, `PYSEC-2026-2281`, `PYSEC-2026-248`, `PYSEC-2026-249`; fixed in `starlette>=1.3.1`). Upgrading `starlette` to `>=1.3.1` requires newer FastAPI + Pydantic v2 (`pydantic-core`), which cannot be built/installed as a binary wheel on `aarch64-linux-android` Python 3.14 in this local environment. Upgrade `fastapi`, `pydantic>=2`, and `starlette>=1.3.1` together before any public production deployment on Linux/Docker.
 
 ## License
 
